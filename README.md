@@ -15,7 +15,7 @@ John Robert B. Soriano
 
 DMVault is an employee-only intellectual property management platform and zero-knowledge encrypted file vault built for DMV IP Consultancy. Sensitive client documents are encrypted and decrypted in the browser using a Rust WebAssembly module (AES-256-GCM, X25519 key exchange, and Argon2id key derivation), backed by SHA-256 integrity verification, TOTP two-factor authentication, role-based access control, and tamper-evident audit logging on SvelteKit and Supabase.
 
-## Repository layout
+## Repository layout 
 
 ```text
 DMVault/
