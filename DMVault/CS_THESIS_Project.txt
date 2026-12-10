@@ -1,0 +1,85 @@
+CS THESIS PROJECT
+=================
+
+Title:       DMVault: A Cryptography-Based Security Implementation in a Web-Based
+             Intellectual Property Management System for DMV IP Consultancy
+
+Proponents:  John Patrick J. Del Prado
+             Gabrielle Vivien B. Francisco
+             Jaycee Mark M. Ong
+             John Lawrence P. Sedillo
+
+Degree:      Bachelor of Science in Computer Science
+School:      STI College Novaliches
+Adviser:     John Robert B. Soriano
+Date:        December 2026
+
+Repository:  https://github.com/358283/DMVault
+
+
+ABSTRACT
+--------
+This study focused on the development of DMVault, a cryptography-based
+web-based intellectual property management system designed for DMV IP
+Consultancy. It aimed to address challenges in fragmented file management,
+document retrieval, and data security by providing a centralized platform
+for managing confidential intellectual property records. The system integrates
+AES-256-GCM encryption, SHA-256 hashing, role-based access control,
+Time-based One-Time Password (TOTP) authentication, and a tamper-evident
+audit ledger to ensure data confidentiality, integrity, and accountability.
+The study employed a developmental research design, with system acceptability
+evaluated through the Technology Acceptance Model (TAM) and software quality
+assessed using the ISO/IEC 25010:2023 model. Results showed positive user
+acceptance, with all four TAM dimensions receiving a rating of Strongly
+Agree. The ISO/IEC 25010:2023 evaluation also indicated generally favorable
+software quality, with security receiving the highest weighted mean of 3.80.
+Overall, the findings demonstrate that DMVault provides a centralized and
+security-oriented solution for improving the management and protection of
+intellectual property records at DMV IP Consultancy.
+
+
+FILES IN THIS FOLDER
+--------------------
+CS_THESIS_Project.txt              this file
+CS_THESIS_Project_Manuscript.pdf   the full thesis manuscript (162 pages)
+Source_Code/                       the system's source code
+    src/                SvelteKit 2 / Svelte 5 web application and unit tests
+    rust/               Rust to WebAssembly client-side cryptography module
+    supabase/schema.sql consolidated PostgreSQL schema, RLS, views, and RPCs
+    scripts/            WASM build, root bootstrap, and integrity scan scripts
+    .github/workflows/  backup, restore, integrity scan, and reminder workflows (disabled)
+
+
+TECHNOLOGY STACK
+----------------
+Frontend:     SvelteKit 2, Svelte 5 (runes), TypeScript 5, Tailwind CSS 4, shadcn-svelte
+Cryptography: Rust to WebAssembly (AES-256-GCM, X25519, Argon2id, SHA-256, HKDF, Zeroize)
+Database:     Supabase (PostgreSQL with Row Level Security, Auth + TOTP MFA, Storage, Realtime)
+Email & Docs: Resend, jsPDF, LibreOffice WASM
+Testing:      Vitest, Playwright
+Hosting:      Vercel
+
+
+RUNNING IT LOCALLY
+------------------
+The application reads its configuration from an environment file inside
+Source_Code/. Copy .env.example to .env and fill in your own Supabase,
+cryptography, and Resend credentials (secrets are not included here).
+
+    cd Source_Code
+    cp .env.example .env
+    npm install
+
+Apply Source_Code/supabase/schema.sql in your Supabase SQL Editor (or via
+psql), expose the "api" schema (and remove "public") under Settings -> API,
+and configure your redirect URL under Authentication -> URL Configuration.
+
+Then compile the Rust WebAssembly module, bootstrap the first System Admin
+account, and start the development server:
+
+    npm run build:wasm
+    node scripts/bootstrap-root.mjs --email admin@example.com
+    npm run dev
+
+See Source_Code/README.md for full prerequisites, testing commands, and
+instructions for configuring the background GitHub Actions workflows.

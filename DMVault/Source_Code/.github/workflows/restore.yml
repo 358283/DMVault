@@ -1,0 +1,161 @@
+name: System Recovery Restore (Cloudflare R2 to Supabase)
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_folder:
+        description: 'The backup snapshot folder to restore (e.g., 2026-08-06)'
+        required: true
+        type: string
+      include_storage:
+        description: 'Also restore storage schema metadata (full disaster recovery)'
+        required: true
+        type: choice
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
+
+env:
+  PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+  # Use the Supabase Session Pooler host to avoid IPv6 issues on GitHub runners.
+  DB_HOST: ${{ secrets.SUPABASE_DB_HOST }}
+  DB_USER: postgres.${{ secrets.SUPABASE_PROJECT_REF }}
+
+jobs:
+  run-restore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install DB Client & Rclone
+        run: |
+          # Add PostgreSQL APT repo for v17 client (matches Supabase server)
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17 unzip
+
+          # rclone: pin a current release — same reason as backup.yml (Ubuntu's
+          # 1.60.x apt build gets "501 NotImplemented" from Cloudflare R2).
+          RCLONE_VERSION="v1.75.0"
+          curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/SHA256SUMS" \
+            | grep " rclone-${RCLONE_VERSION}-linux-amd64.zip$" \
+            | sha256sum -c -
+          unzip -o -q "rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          sudo install -m 0755 "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version
+
+      - name: Execute Restore Pipeline
+        run: |
+          BACKUP_FOLDER="${{ github.event.inputs.backup_folder }}"
+          INCLUDE_STORAGE="${{ github.event.inputs.include_storage }}"
+          echo "Initiating recovery action using snapshot folder: $BACKUP_FOLDER (include_storage=$INCLUDE_STORAGE)"
+
+          # 1. Download Database Backup File
+          echo "Downloading database dump from Cloudflare R2..."
+          export AWS_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
+          export AWS_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+          if ! aws s3 cp "s3://${{ secrets.R2_DB_BUCKET }}/$BACKUP_FOLDER/db_backup.dump" ./db_backup.dump \
+            --endpoint-url "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com" \
+            --region auto; then
+            echo "Error: Failed to download database dump from R2."
+            exit 1
+          fi
+
+          # 2. Database Reversion
+          echo "Reverting database schema and table rows..."
+
+          # Temporarily drop trigger dependent on private.handle_new_user() to avoid dependency block
+          echo "Dropping dependent system triggers..."
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;"
+
+          # Scope the restore to the dumped schemas. The storage schema (Supabase-managed
+          # bucket/object metadata) is only rebuilt for full disaster recovery.
+          SCHEMA_ARGS="-n private -n api"
+          if [ "$INCLUDE_STORAGE" = "true" ]; then
+            SCHEMA_ARGS="$SCHEMA_ARGS -n storage"
+          fi
+
+          RESTORE_EXIT_CODE=0
+          pg_restore \
+            -h "$DB_HOST" \
+            -U "$DB_USER" \
+            -d postgres \
+            -p 5432 \
+            --clean \
+            --if-exists \
+            --no-owner \
+            $SCHEMA_ARGS \
+            ./db_backup.dump || RESTORE_EXIT_CODE=$?
+
+          echo "pg_restore completed with exit code: $RESTORE_EXIT_CODE"
+          if [ "$RESTORE_EXIT_CODE" -ge 2 ]; then
+            echo "Error: pg_restore failed with a fatal error."
+            # Attempt to restore the trigger even on failure
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION private.handle_new_user();"
+            exit 1
+          fi
+
+          echo "Recreating system triggers..."
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION private.handle_new_user();"
+
+          echo "Re-granting Database schema & table permissions..."
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "
+            -- Base tables are internal; only authenticated/service_role with RLS
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA private TO authenticated;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA private TO service_role;
+            GRANT ALL ON ALL SEQUENCES IN SCHEMA private TO authenticated, service_role;
+
+            -- api schema is the REST surface (security_invoker views + functions)
+            GRANT USAGE ON SCHEMA api TO anon, authenticated, service_role;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA api TO authenticated, service_role;
+            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA api TO authenticated, service_role;
+          "
+
+          echo "Database successfully restored."
+
+          # 3. Storage Reversion
+          echo "Configuring rclone..."
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [supabase]
+          type = s3
+          provider = Other
+          access_key_id = ${{ secrets.SUPABASE_S3_ACCESS_KEY }}
+          secret_access_key = ${{ secrets.SUPABASE_S3_SECRET_KEY }}
+          endpoint = https://${{ secrets.SUPABASE_PROJECT_REF }}.storage.supabase.co/storage/v1/s3
+          region = ap-northeast-2
+          no_check_bucket = true
+
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key = ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          endpoint = https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          region = auto
+          no_check_bucket = true
+          EOF
+
+          # Each subfolder of the snapshot is one bucket (created by backup.yml).
+          echo "Syncing storage objects from R2 backup back to Supabase..."
+          BUCKET_DIRS=$(rclone lsf --dirs-only "r2:${{ secrets.R2_STORAGE_BUCKET }}/$BACKUP_FOLDER/")
+
+          while IFS= read -r DIR; do
+            BUCKET="${DIR%/}"
+            [ -z "$BUCKET" ] && continue
+            echo "Restoring bucket: $BUCKET"
+            if ! rclone sync "r2:${{ secrets.R2_STORAGE_BUCKET }}/$BACKUP_FOLDER/$BUCKET" "supabase:$BUCKET" \
+              --verbose \
+              --s3-disable-checksum \
+              --s3-no-check-bucket \
+              --s3-list-version 2 \
+              --no-update-modtime \
+              --retries 5; then
+              echo "Error: rclone storage sync failed for bucket: $BUCKET"
+              exit 1
+            fi
+          done <<< "$BUCKET_DIRS"
+          echo "Storage objects successfully restored."
+          echo "System recovery completed successfully."

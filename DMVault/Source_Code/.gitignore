@@ -1,0 +1,40 @@
+node_modules
+
+# Output
+.output
+.vercel
+.netlify
+.wrangler
+/.svelte-kit
+/build
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.*
+!.env.example
+!.env.test
+
+# Vite
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+# Playwright
+test-results
+
+#Wasm
+rust/target/
+static/wasm/libreoffice/
+
+#Trash
+*.Identifier
+
+# Environement
+/.stfolder
+*.backup
+wipe-data.sql
+bootstrap-root.mjs
+root-bootstrap.mjs
+root-bootstrap.test.mjs

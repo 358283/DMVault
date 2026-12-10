@@ -1,0 +1,28 @@
+name: Deadline Reminders Cron
+
+# Weekly digest of application deadlines (posts to /api/cron/deadline-reminders).
+# 16:00 UTC Sunday = 00:00 Monday Asia/Manila: the digest lands at midnight
+# as the workweek begins. The endpoint computes its window in Manila time.
+on:
+  # Scheduled trigger disabled by default. Uncomment once repository secrets are configured.
+  # schedule:
+  #   - cron: '0 16 * * 0'
+  workflow_dispatch: # manual trigger from the Actions tab
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: POST deadline reminders
+        run: |
+          response=$(curl -sS -w "\n%{http_code}" -X POST \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ vars.APP_URL }}/api/cron/deadline-reminders")
+          body=$(echo "$response" | head -n -1)
+          status=$(echo "$response" | tail -n 1)
+          echo "HTTP $status"
+          echo "$body"
+          if [ "$status" -ne 200 ]; then
+            echo "::error::Deadline reminders endpoint returned $status"
+            exit 1
+          fi

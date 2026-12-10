@@ -1,0 +1,315 @@
+name: File Integrity Backup Check & Restore
+
+# Single-object recovery for a file-integrity finding.
+#
+# check   — downloads the current version's ciphertext from the selected R2
+#           snapshot, SHA-256 hashes it, and records the result in
+#           private.file_integrity_backup_checks (no writes to storage).
+# restore — performs the same check, then copies the object back to Supabase
+#           Storage ONLY when the hash matches expected_hash. It re-verifies
+#           the uploaded object, re-checks that file_metadata still points at
+#           the same version/path/baseline, and finally resolves the finding.
+#
+# Chain safety: this workflow never updates file_ledger, original_hash, or
+# current_version. It only overwrites the current version's ciphertext object.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check or restore'
+        required: true
+        type: choice
+        default: 'check'
+        options:
+          - 'check'
+          - 'restore'
+      backup_folder:
+        description: 'R2 snapshot folder (YYYY-MM-DD)'
+        required: true
+        type: string
+      file_id:
+        description: 'File UUID'
+        required: true
+        type: string
+      file_name:
+        description: 'File name (audit only)'
+        required: true
+        type: string
+      version:
+        description: 'Current version number'
+        required: true
+        type: string
+      storage_path:
+        description: 'Object path ({file_id}/{version})'
+        required: true
+        type: string
+      expected_hash:
+        description: 'Expected ciphertext SHA-256 (64 hex)'
+        required: true
+        type: string
+      finding_id:
+        description: 'Finding UUID'
+        required: true
+        type: string
+      actor_id:
+        description: 'Requesting user UUID (audit only)'
+        required: true
+        type: string
+      actor_ip:
+        description: 'Requesting client IP (audit only)'
+        required: true
+        type: string
+
+env:
+  PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+  DB_HOST: ${{ secrets.SUPABASE_DB_HOST }}
+  DB_USER: postgres.${{ secrets.SUPABASE_PROJECT_REF }}
+  MODE: ${{ github.event.inputs.mode }}
+  BACKUP_FOLDER: ${{ github.event.inputs.backup_folder }}
+  FILE_ID: ${{ github.event.inputs.file_id }}
+  FILE_NAME: ${{ github.event.inputs.file_name }}
+  FILE_VERSION: ${{ github.event.inputs.version }}
+  STORAGE_PATH: ${{ github.event.inputs.storage_path }}
+  EXPECTED_HASH: ${{ github.event.inputs.expected_hash }}
+  FINDING_ID: ${{ github.event.inputs.finding_id }}
+  ACTOR_ID: ${{ github.event.inputs.actor_id }}
+  ACTOR_IP: ${{ github.event.inputs.actor_ip }}
+
+jobs:
+  check-or-restore:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install DB Client & Rclone
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17 unzip
+
+          RCLONE_VERSION="v1.75.0"
+          curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/SHA256SUMS" \
+            | grep " rclone-${RCLONE_VERSION}-linux-amd64.zip$" \
+            | sha256sum -c -
+          unzip -o -q "rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          sudo install -m 0755 "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version
+
+      - name: Validate inputs & configure rclone
+        run: |
+          set -euo pipefail
+
+          if [ "$MODE" != "check" ] && [ "$MODE" != "restore" ]; then
+            echo "::error::mode must be check or restore"; exit 1
+          fi
+          if ! [[ "$BACKUP_FOLDER" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::invalid backup_folder"; exit 1
+          fi
+          if ! [[ "$FILE_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "::error::invalid file_id"; exit 1
+          fi
+          if ! [[ "$FINDING_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "::error::invalid finding_id"; exit 1
+          fi
+          if ! [[ "$ACTOR_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "::error::invalid actor_id"; exit 1
+          fi
+          if ! [[ "$FILE_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "::error::invalid version"; exit 1
+          fi
+          if ! [[ "$EXPECTED_HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid expected_hash"; exit 1
+          fi
+          if ! [[ "$STORAGE_PATH" =~ ^[0-9a-fA-F-]{36}/[0-9]+$ ]]; then
+            echo "::error::invalid storage_path"; exit 1
+          fi
+          if [ "${STORAGE_PATH%%/*}" != "$FILE_ID" ] || [ "${STORAGE_PATH##*/}" != "$FILE_VERSION" ]; then
+            echo "::error::storage_path does not match file_id/version"; exit 1
+          fi
+          if [ -z "$ACTOR_IP" ]; then
+            echo "::error::actor_ip is required"; exit 1
+          fi
+
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [supabase]
+          type = s3
+          provider = Other
+          access_key_id = ${{ secrets.SUPABASE_S3_ACCESS_KEY }}
+          secret_access_key = ${{ secrets.SUPABASE_S3_SECRET_KEY }}
+          endpoint = https://${{ secrets.SUPABASE_PROJECT_REF }}.storage.supabase.co/storage/v1/s3
+          region = ap-northeast-2
+          no_check_bucket = true
+
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key = ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          endpoint = https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          region = auto
+          no_check_bucket = true
+          EOF
+
+      - name: Download & hash the snapshot object
+        id: probe
+        run: |
+          set -uo pipefail
+          rm -f ./backup-object.bin ./download.err
+          DOWNLOAD_ERROR=""
+          if ! rclone copyto \
+            "r2:${{ secrets.R2_STORAGE_BUCKET }}/$BACKUP_FOLDER/application-files/$STORAGE_PATH" \
+            ./backup-object.bin \
+            --s3-disable-checksum --s3-no-check-bucket --s3-list-version 2 \
+            --retries 5 2>download.err; then
+            DOWNLOAD_ERROR=$(head -c 2000 download.err | tr '\n' ' ')
+          fi
+
+          ACTUAL_HASH=""
+          MATCHES="false"
+          if [ -z "$DOWNLOAD_ERROR" ] && [ -f ./backup-object.bin ]; then
+            ACTUAL_HASH=$(sha256sum ./backup-object.bin | awk '{print $1}')
+            if [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ]; then MATCHES="true"; fi
+          else
+            DOWNLOAD_ERROR="${DOWNLOAD_ERROR:-snapshot object is missing}"
+          fi
+
+          echo "actual_hash=$ACTUAL_HASH" >> "$GITHUB_OUTPUT"
+          echo "matches=$MATCHES" >> "$GITHUB_OUTPUT"
+
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -v ON_ERROR_STOP=1 \
+            -v finding_id="$FINDING_ID" -v file_id="$FILE_ID" \
+            -v backup_folder="$BACKUP_FOLDER" -v storage_path="$STORAGE_PATH" \
+            -v expected_hash="$EXPECTED_HASH" -v actual_hash="$ACTUAL_HASH" \
+            -v matches="$MATCHES" -v error_message="$DOWNLOAD_ERROR" <<'SQL'
+          INSERT INTO private.file_integrity_backup_checks (
+            finding_id, file_id, backup_folder, storage_path,
+            expected_hash, actual_hash, matches_expected, error_message
+          ) VALUES (
+            :'finding_id'::uuid, :'file_id'::uuid, :'backup_folder', :'storage_path',
+            :'expected_hash', NULLIF(:'actual_hash', ''), :'matches'::boolean,
+            NULLIF(:'error_message', '')
+          );
+          SQL
+
+          echo "Snapshot hash: ${ACTUAL_HASH:-none} (match=$MATCHES)"
+
+      - name: Restore the current version
+        if: inputs.mode == 'restore'
+        run: |
+          set -euo pipefail
+
+          fail_restore() {
+            local REASON="$1"
+            echo "::error::$REASON"
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -v ON_ERROR_STOP=1 \
+              -v finding_id="$FINDING_ID" -v actor_id="$ACTOR_ID" -v actor_ip="$ACTOR_IP" \
+              -v file_name="$FILE_NAME" -v version="$FILE_VERSION" \
+              -v reason="$REASON" <<'SQL'
+            UPDATE private.file_integrity_findings
+            SET status = 'quarantined',
+                resolution_note = :'reason',
+                updated_at = now()
+            WHERE finding_id = :'finding_id'::uuid
+              AND status = 'restoring';
+
+            INSERT INTO private.audit_logs (
+              actor_id, details, severity_level, ip_address, event_type, changes
+            ) VALUES (
+              :'actor_id'::uuid,
+              format('Restore failed for "%s" (v%s): %s', :'file_name', :'version'::integer, :'reason'),
+              'warning', :'actor_ip'::inet, 'File Restore Failed',
+              jsonb_build_object(
+                'status', jsonb_build_object('old', 'restoring', 'new', 'quarantined'),
+                'error', jsonb_build_object('old', NULL, 'new', :'reason')
+              )
+            );
+          SQL
+            exit 1
+          }
+
+          if [ "${{ steps.probe.outputs.matches }}" != "true" ]; then
+            fail_restore "The snapshot ciphertext does not match the recorded baseline."
+          fi
+
+          # Never restore into a stale path: the file must still be at the
+          # version/path/hash the finding was raised against.
+          CURRENT_META=$(psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -t -A -F '|' \
+            -v file_id="$FILE_ID" <<'SQL'
+          SELECT current_version, storage_path, COALESCE(encrypted_hash, '')
+          FROM private.file_metadata
+          WHERE file_id = :'file_id'::uuid;
+          SQL
+          )
+          EXPECTED_META="$FILE_VERSION|$STORAGE_PATH|$EXPECTED_HASH"
+          if [ "$CURRENT_META" != "$EXPECTED_META" ]; then
+            fail_restore "The file metadata changed since the finding was raised. Re-run the scan."
+          fi
+
+          if ! rclone copyto \
+            "r2:${{ secrets.R2_STORAGE_BUCKET }}/$BACKUP_FOLDER/application-files/$STORAGE_PATH" \
+            "supabase:application-files/$STORAGE_PATH" \
+            --s3-disable-checksum --s3-no-check-bucket --s3-list-version 2 \
+            --no-update-modtime --retries 5; then
+            fail_restore "Uploading the snapshot object to Supabase Storage failed."
+          fi
+
+          rm -f ./restored-object.bin
+          if ! rclone copyto \
+            "supabase:application-files/$STORAGE_PATH" ./restored-object.bin \
+            --s3-disable-checksum --s3-no-check-bucket --retries 5; then
+            fail_restore "The restored object could not be read back for verification."
+          fi
+          RESTORED_HASH=$(sha256sum ./restored-object.bin | awk '{print $1}')
+          if [ "$RESTORED_HASH" != "$EXPECTED_HASH" ]; then
+            fail_restore "The uploaded object failed SHA-256 verification (${RESTORED_HASH})."
+          fi
+
+          # Re-check metadata after the upload: a revision that landed mid-flight
+          # must not be marked resolved against the old path.
+          CURRENT_META_AFTER=$(psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -t -A -F '|' \
+            -v file_id="$FILE_ID" <<'SQL'
+          SELECT current_version, storage_path, COALESCE(encrypted_hash, '')
+          FROM private.file_metadata
+          WHERE file_id = :'file_id'::uuid;
+          SQL
+          )
+          if [ "$CURRENT_META_AFTER" != "$EXPECTED_META" ]; then
+            fail_restore "The file changed while the restore was running. Re-scan before retrying."
+          fi
+
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -v ON_ERROR_STOP=1 \
+            -v finding_id="$FINDING_ID" -v actor_id="$ACTOR_ID" -v actor_ip="$ACTOR_IP" \
+            -v file_name="$FILE_NAME" -v version="$FILE_VERSION" \
+            -v backup_folder="$BACKUP_FOLDER" -v expected_hash="$EXPECTED_HASH" \
+            -v restored_hash="$RESTORED_HASH" <<'SQL'
+          UPDATE private.file_integrity_findings
+          SET status = 'resolved',
+              resolution = 'restored_from_backup',
+              resolution_note = format('Restored from snapshot %s and verified against the recorded ciphertext hash.', :'backup_folder'),
+              restore_backup_folder = :'backup_folder',
+              resolved_by = :'actor_id'::uuid,
+              resolved_at = now(),
+              quarantined_at = NULL,
+              quarantined_by = NULL,
+              quarantine_reason = NULL,
+              updated_at = now()
+          WHERE finding_id = :'finding_id'::uuid
+            AND status = 'restoring';
+
+          INSERT INTO private.audit_logs (
+            actor_id, details, severity_level, ip_address, event_type, changes
+          ) VALUES (
+            :'actor_id'::uuid,
+            format('Restored "%s" (v%s) from snapshot %s; SHA-256 matched the recorded baseline.', :'file_name', :'version'::integer, :'backup_folder'),
+            'notice', :'actor_ip'::inet, 'Restored File From Backup',
+            jsonb_build_object(
+              'status', jsonb_build_object('old', 'restoring', 'new', 'resolved'),
+              'backup_folder', jsonb_build_object('old', NULL, 'new', :'backup_folder'),
+              'expected_hash', jsonb_build_object('old', NULL, 'new', :'expected_hash'),
+              'restored_hash', jsonb_build_object('old', NULL, 'new', :'restored_hash')
+            )
+          );
+          SQL
+
+          echo "Restore completed and verified for $STORAGE_PATH."

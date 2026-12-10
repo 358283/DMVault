@@ -1,0 +1,51 @@
+name: Storage Integrity Scan
+
+# Daily ciphertext integrity scan — downloads every non-archived blob from the
+# application-files bucket on the runner, SHA-256 hashes it, and compares it
+# against file_metadata.encrypted_hash recorded at upload time. Runs entirely
+# on the runner (no serverless timeout / Vercel bandwidth exposure, same
+# philosophy as backup.yml). Findings are written to the scan history tables
+# (visible in /files → Scan History) and fanned out to System Admins via
+# in-app notification + one Resend bcc email.
+#
+# 03:00 UTC = 11:00 Asia/Manila — after the nightly 02:00 UTC backup so a
+# freshly-completed snapshot is always available for recovery comparison.
+on:
+  # Scheduled trigger disabled by default. Uncomment once repository secrets are configured.
+  # schedule:
+  #   - cron: '0 3 * * *'
+  workflow_dispatch: # manual trigger from the Actions tab (or in-app button)
+    inputs:
+      dry_run:
+        description: 'Report only — write no scan history or alerts'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run integrity scan
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          args=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then args+=(--dry-run); fi
+          node scripts/integrity-scan.mjs "${args[@]}"

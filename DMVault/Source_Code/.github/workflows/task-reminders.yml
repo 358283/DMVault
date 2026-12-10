@@ -1,0 +1,28 @@
+name: Task Reminders Cron
+
+# Daily digest for task due dates (GitHub Actions replaces a Vercel cron —
+# Hobby plan only allows daily crons and we need a fixed morning slot).
+# 01:00 UTC = 09:00 Asia/Manila, so reminders land at the start of the workday.
+on:
+  # Scheduled trigger disabled by default. Uncomment once repository secrets are configured.
+  # schedule:
+  #   - cron: '0 1 * * *'
+  workflow_dispatch: # manual trigger from the Actions tab
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: POST task reminders
+        run: |
+          response=$(curl -sS -w "\n%{http_code}" -X POST \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ vars.APP_URL }}/api/cron/task-reminders")
+          body=$(echo "$response" | head -n -1)
+          status=$(echo "$response" | tail -n 1)
+          echo "HTTP $status"
+          echo "$body"
+          if [ "$status" -ne 200 ]; then
+            echo "::error::Task reminders endpoint returned $status"
+            exit 1
+          fi

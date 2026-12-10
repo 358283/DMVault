@@ -1,0 +1,226 @@
+name: Automated & Manual Backup (Supabase to Cloudflare R2)
+
+# The cron below NEVER changes — it fires nightly at 02:00 UTC (10:00 Asia/Manila).
+# Whether a scheduled night actually runs a backup is decided at runtime by the
+# `private.backup_schedule` row, editable from the app's /system/backups page
+# (daily / weekly / monthly / paused). Manual dispatches always run.
+on:
+  # Scheduled trigger disabled by default. Uncomment once repository secrets are configured.
+  # schedule:
+  #   - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      log_id:
+        description: 'Database log record ID for manual tracking'
+        required: false
+        type: string
+
+env:
+  PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+  # Use the Supabase Session Pooler host to avoid IPv6 issues on GitHub runners,
+  # e.g. aws-0-ap-northeast-2.pooler.supabase.com
+  DB_HOST: ${{ secrets.SUPABASE_DB_HOST }}
+  DB_USER: postgres.${{ secrets.SUPABASE_PROJECT_REF }}
+
+jobs:
+  run-backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install DB Client & Rclone
+        run: |
+          # Add PostgreSQL APT repo for v17 client (matches Supabase server)
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17 jq unzip
+
+          # rclone: pin a current release. Ubuntu's apt build (1.60.x, 2022) streams
+          # S3->S3 copies of larger objects with aws-chunked requests that Cloudflare
+          # R2 rejects with "501 NotImplemented" (fixed upstream — rclone/rclone#9511).
+          RCLONE_VERSION="v1.75.0"
+          curl -fsSLO "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/SHA256SUMS" \
+            | grep " rclone-${RCLONE_VERSION}-linux-amd64.zip$" \
+            | sha256sum -c -
+          unzip -o -q "rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          sudo install -m 0755 "rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version
+
+      - name: Check Backup Schedule Gate
+        id: gate
+        # Manual dispatch (Run Backup Now) bypasses the schedule entirely.
+        # The verdict is exposed as the `due` step output: the pipeline step below
+        # is conditioned on it, because `exit 0` here only ends *this* step, not
+        # the job — without the output the pipeline would always run.
+        if: github.event_name == 'schedule'
+        run: |
+          # Default to skip; only the pass path flips it to true.
+          echo "due=false" >> "$GITHUB_OUTPUT"
+          echo "Scheduled run — consulting private.backup_schedule..."
+          ROW=$(psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -t -A -F'|' \
+            -c "SELECT enabled, frequency, day_of_week, day_of_month FROM private.backup_schedule WHERE id = 1;")
+
+          if [ -z "$ROW" ]; then
+            echo "::error::backup_schedule row is missing — failing safe."
+            exit 1
+          fi
+
+          ENABLED=$(echo "$ROW" | cut -d'|' -f1)
+          FREQUENCY=$(echo "$ROW" | cut -d'|' -f2)
+          DAY_OF_WEEK=$(echo "$ROW" | cut -d'|' -f3)
+          DAY_OF_MONTH=$(echo "$ROW" | cut -d'|' -f4)
+          TODAY_DOW=$(date -u +%u)    # 1 (Mon) .. 7 (Sun), matches day_of_week
+          TODAY_DOM=$(date -u +%-d)   # 1..31
+
+          DUE=false
+          REASON="today does not match the $FREQUENCY schedule"
+          if [ "$ENABLED" != "t" ]; then
+            REASON="automated backups are paused in /system/backups"
+          elif [ "$FREQUENCY" = "daily" ]; then
+            DUE=true
+          elif [ "$FREQUENCY" = "weekly" ] && [ "$TODAY_DOW" = "$DAY_OF_WEEK" ]; then
+            DUE=true
+          elif [ "$FREQUENCY" = "monthly" ] && [ "$TODAY_DOM" = "$DAY_OF_MONTH" ]; then
+            DUE=true
+          fi
+
+          if [ "$DUE" != "true" ]; then
+            echo "::notice::Skipping backup — $REASON."
+            exit 0
+          fi
+          echo "due=true" >> "$GITHUB_OUTPUT"
+          echo "Schedule gate passed ($FREQUENCY) — proceeding."
+
+      - name: Execute Backup Pipeline
+        # Scheduled runs execute only when the gate marked them due; manual
+        # dispatches (gate step skipped) always run.
+        if: github.event_name != 'schedule' || steps.gate.outputs.due == 'true'
+        run: |
+          START_TIME=$(date +%s)
+          DATE_STR=$(date +%Y-%m-%d)
+          FOLDER_NAME=$DATE_STR
+
+          # 1. Initialize Log ID
+          LOG_ID="${{ github.event.inputs.log_id }}"
+          if [ -z "$LOG_ID" ]; then
+            # Scheduled run - create the database log
+            echo "No log_id provided. Creating scheduled log entry..."
+            LOG_ID=$(psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -t -A -c "INSERT INTO private.backup_logs (backup_type, status) VALUES ('scheduled', 'running') RETURNING id;" | head -n1)
+          else
+            # Manual run - update log to running
+            echo "Manual log_id provided: $LOG_ID. Updating status to running..."
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "UPDATE private.backup_logs SET status = 'running' WHERE id = '$LOG_ID';"
+          fi
+
+          echo "Initialized LOG_ID: $LOG_ID"
+
+          # 2. Database Backup — private (app data), api (views/functions),
+          #    storage (bucket/object metadata for full disaster recovery).
+          #    auth.users is managed by Supabase Auth and intentionally excluded.
+          echo "Dumping database..."
+          if ! pg_dump -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -F c -b -v -n private -n api -n storage -f db_backup.dump; then
+            ERROR_MSG="pg_dump failed"
+            echo "Error: $ERROR_MSG"
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "UPDATE private.backup_logs SET status = 'failed', error_message = '$ERROR_MSG', completed_at = now() WHERE id = '$LOG_ID';"
+            exit 1
+          fi
+
+          DB_SIZE=$(stat -c%s "db_backup.dump")
+          DB_FILE_NAME="$FOLDER_NAME/db_backup.dump"
+
+          echo "Uploading database dump to R2..."
+          # Configure aws credentials for R2 upload
+          export AWS_ACCESS_KEY_ID=${{ secrets.R2_ACCESS_KEY_ID }}
+          export AWS_SECRET_ACCESS_KEY=${{ secrets.R2_SECRET_ACCESS_KEY }}
+          if ! aws s3 cp db_backup.dump "s3://${{ secrets.R2_DB_BUCKET }}/$DB_FILE_NAME" \
+            --endpoint-url "https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com" \
+            --region auto; then
+            ERROR_MSG="R2 database upload failed"
+            echo "Error: $ERROR_MSG"
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "UPDATE private.backup_logs SET status = 'failed', error_message = '$ERROR_MSG', completed_at = now() WHERE id = '$LOG_ID';"
+            exit 1
+          fi
+
+          # 3. Storage Sync
+          echo "Configuring rclone..."
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [supabase]
+          type = s3
+          provider = Other
+          access_key_id = ${{ secrets.SUPABASE_S3_ACCESS_KEY }}
+          secret_access_key = ${{ secrets.SUPABASE_S3_SECRET_KEY }}
+          endpoint = https://${{ secrets.SUPABASE_PROJECT_REF }}.storage.supabase.co/storage/v1/s3
+          region = ap-northeast-2
+          no_check_bucket = true
+
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key = ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          endpoint = https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          region = auto
+          no_check_bucket = true
+          EOF
+
+          # Sync every NON-PUBLIC bucket, discovered live from storage.buckets —
+          # new private buckets are picked up automatically; public-data is excluded.
+          echo "Running rclone sync from Supabase to R2..."
+          BUCKETS=$(psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -t -A \
+            -c "SELECT name FROM storage.buckets WHERE public = false ORDER BY name;")
+
+          SYNC_FAILED=""
+          while IFS= read -r BUCKET; do
+            [ -z "$BUCKET" ] && continue
+            echo "Syncing bucket: $BUCKET"
+            # --s3-list-version 2: Supabase's recommended list API for rclone.
+            # --retries 5: ride out transient gateway errors instead of failing the run.
+            if ! rclone sync "supabase:$BUCKET" "r2:${{ secrets.R2_STORAGE_BUCKET }}/$FOLDER_NAME/$BUCKET/" \
+              --verbose \
+              --s3-disable-checksum \
+              --s3-no-check-bucket \
+              --s3-list-version 2 \
+              --no-update-modtime \
+              --retries 5; then
+              SYNC_FAILED="$BUCKET"
+              break
+            fi
+          done <<< "$BUCKETS"
+
+          if [ -n "$SYNC_FAILED" ]; then
+            ERROR_MSG="rclone storage sync failed for bucket: $SYNC_FAILED"
+            echo "Error: $ERROR_MSG"
+            psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "UPDATE private.backup_logs SET status = 'failed', error_message = '$ERROR_MSG', completed_at = now() WHERE id = '$LOG_ID';"
+            exit 1
+          fi
+
+          # Get total size of files synced inside this folder in R2
+          STORAGE_SIZE=$(rclone size "r2:${{ secrets.R2_STORAGE_BUCKET }}/$FOLDER_NAME/" --json | jq '.bytes')
+
+          # 4. Retention — prune snapshot objects older than 31 days.
+          #    Runs only after a fully successful backup, so a failed run
+          #    can never trigger deletions. Non-fatal by design.
+          echo "Pruning backups older than 31 days from R2..."
+          rclone delete "r2:${{ secrets.R2_DB_BUCKET }}" --min-age 31d --verbose \
+            || echo "::warning::DB bucket retention pass failed (non-fatal)"
+          rclone delete "r2:${{ secrets.R2_STORAGE_BUCKET }}" --min-age 31d --verbose \
+            || echo "::warning::Storage bucket retention pass failed (non-fatal)"
+
+          # 5. Finalize log entry
+          END_TIME=$(date +%s)
+          DURATION=$((END_TIME - START_TIME))
+
+          echo "Updating database log status to completed..."
+          psql -h "$DB_HOST" -U "$DB_USER" -d postgres -p 5432 -c "
+            UPDATE private.backup_logs 
+            SET 
+              status = 'completed', 
+              db_file_name = '$DB_FILE_NAME', 
+              db_file_size = $DB_SIZE, 
+              storage_size = $STORAGE_SIZE, 
+              duration_seconds = $DURATION, 
+              completed_at = now() 
+            WHERE id = '$LOG_ID';
+          "
+          echo "Backup pipeline successfully executed."
